@@ -24,6 +24,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"encoding/json"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/samber/lo"
@@ -46,7 +47,7 @@ const (
 	ParamSeparator = ","
 
 	HTTPRouteRulesMax      = 16
-	HTTPRouteMatchesMax    = 8
+	HTTPRouteMatchesMax    = 64
 	HTTPRouteMatchesMaxMax = HTTPRouteRulesMax * HTTPRouteMatchesMax
 )
 
@@ -59,6 +60,7 @@ const (
 //	3: host name
 //	4: path
 var uriRegexp = regexp.MustCompile(`^((https?)://([^/]+))?(/.*)?$`)
+
 
 type ResourcesToIRConverter interface {
 	Convert(Storage) (intermediate.IR, field.ErrorList)
@@ -160,11 +162,16 @@ func (c *resourcesToIRConverter) toHTTPRoutesAndGateways(spec *openapi3.T, resou
 		matchers = append(matchers, pathItemToHTTPMatchers(pathItem, relativePath, servers, errors)...)
 	}
 
+
 	// group each expected listener (given by the hostnames) by the sets of http matchers related to the listener
-	listenersByHTTPRouteRuleMatcher := make(map[httpRouteRuleMatcher][]string)
+	listenersByHTTPRouteRuleMatcher := make(map[string][]string)
 	for _, matcher := range matchers {
 		listener := fmt.Sprintf("%s://%s", matcher.protocol, matcher.host)
-		listenersByHTTPRouteRuleMatcher[matcher.httpRouteRuleMatcher] = append(listenersByHTTPRouteRuleMatcher[matcher.httpRouteRuleMatcher], listener)
+		httpRouteRuleMatcherMarshal, err := json.Marshal(matcher.httpRouteRuleMatcher)
+		if err != nil {
+			log.Fatal("Marshal Error: %s", err)
+		}
+		listenersByHTTPRouteRuleMatcher[string(httpRouteRuleMatcherMarshal)] = append(listenersByHTTPRouteRuleMatcher[string(httpRouteRuleMatcherMarshal)], listener)
 	}
 
 	// invert the grouping into a map of listener groups as keys and their corresponding common http matchers as values
@@ -175,7 +182,12 @@ func (c *resourcesToIRConverter) toHTTPRoutesAndGateways(spec *openapi3.T, resou
 		if _, exists := httpRouteRuleMatchersByListeners[group]; !exists {
 			listenerGroups = append(listenerGroups, group)
 		}
-		httpRouteRuleMatchersByListeners[group] = append(httpRouteRuleMatchersByListeners[group], matcher)
+		// listenersByHTTPRouteRuleMatcher := make(map[httpRouteRuleMatcher][]string)
+		var httpRRMatcher httpRouteRuleMatcher;
+		if err := json.Unmarshal([]byte(matcher), &httpRRMatcher); err != nil {
+			log.Fatal("Unmarshal Error: %s", err)
+		}
+		httpRouteRuleMatchersByListeners[group] = append(httpRouteRuleMatchersByListeners[group], httpRRMatcher)
 	}
 
 	// sort listener groups for deterministic output
@@ -411,21 +423,23 @@ func (c *resourcesToIRConverter) buildReferenceGrant(fromGVK schema.GroupVersion
 
 // httpRouteRuleMatcher is abstraction from which to build Gateway API HTTPRouteRules.
 type httpRouteRuleMatcher struct {
-	path    string
-	method  string
-	headers string
-	params  string
+	Path    string      `json:"path"`
+	Method  string      `json:"method"`
+	Headers []openapi3.Parameter `json:"headers"`
+	Params  []openapi3.Parameter `json:"params"`
+	PathParams []openapi3.Parameter `json:"pathParams"`
 }
+
 
 type httpRouteRuleMatchers []httpRouteRuleMatcher
 
 func (m httpRouteRuleMatchers) Len() int      { return len(m) }
 func (m httpRouteRuleMatchers) Swap(i, j int) { m[i], m[j] = m[j], m[i] }
 func (m httpRouteRuleMatchers) Less(i, j int) bool {
-	if m[i].path != m[j].path {
-		return m[i].path < m[j].path
+	if m[i].Path != m[j].Path {
+		return m[i].Path < m[j].Path
 	}
-	return m[i].method < m[j].method
+	return m[i].Method < m[j].Method
 }
 
 // httpRouteMatcher is an abstraction used to associate a http route match to a hostname and protocol that
@@ -451,28 +465,89 @@ func toHTTPRouteRules(matchers httpRouteRuleMatchers, backendRefs []gatewayv1.HT
 		rule := gatewayv1.HTTPRouteRule{
 			BackendRefs: backendRefs,
 		}
-		offfset := i * HTTPRouteMatchesMax
-		for j := 0; j < HTTPRouteMatchesMax && offfset+j < nMatches; j++ {
-			matcher := matchers[offfset+j]
-			ruleMatch := gatewayv1.HTTPRouteMatch{
-				Path: &gatewayv1.HTTPPathMatch{
-					Type:  common.PtrTo(gatewayv1.PathMatchExact),
-					Value: &matcher.path,
-				},
-				Method: common.PtrTo(gatewayv1.HTTPMethod(matcher.method)),
+		offset := i * HTTPRouteMatchesMax
+		for j := 0; j < HTTPRouteMatchesMax && offset+j < nMatches; j++ {
+			matcher := matchers[offset+j]
+
+
+			var ruleMatch gatewayv1.HTTPRouteMatch;
+
+			if matcher.PathParams != nil && len(matcher.PathParams) > 0 {
+				// matcher.Path placeholders vervangen met regex captures
+				for _, pp := range matcher.PathParams {
+					// 1. figure out regex
+					// 2. replace {pp.Name} met regex met named capture
+					// 3. profit?
+					schema := pp.Schema.Value
+
+					var types []string = schema.Type.Slice()
+
+					if len(types) > 1 {
+						log.Fatalf("Too many types in openapi spec for %s %s and param %s: %s", matcher.Method, matcher.Path, pp.Name, types)
+					}
+
+					// the regex pattern that should match
+					var pattern string;
+
+					switch types[0] {
+						case openapi3.TypeString:
+							// default pattern for strings: anything but a slash
+							pattern = `[^/]+`;
+						case openapi3.TypeInteger:
+							// default pattern for integers: any integer, with possible minus prefix
+						  pattern = `-?[0-9]+`;
+						default:
+							log.Fatalf("Unknown type in openapi spec for %s %s and param %s: %s", matcher.Method, matcher.Path, pp.Name, types[0])
+					}
+
+					if schema.Pattern != "" {
+						pattern = schema.Pattern
+					}
+
+					var captureRegex string = fmt.Sprintf("(?<%s>%s)", pp.Name, pattern)
+					log.Printf("%s: %s  %s", types[0], pattern, captureRegex)
+
+					var placeholder string = fmt.Sprintf("{%s}", pp.Name)
+
+					matcher.Path = strings.Replace(matcher.Path, placeholder, captureRegex, 1)
+				}
+
+				path_regex := fmt.Sprintf("^%s$", matcher.Path)
+				ruleMatch = gatewayv1.HTTPRouteMatch{
+					Path: &gatewayv1.HTTPPathMatch{
+						Type:  common.PtrTo(gatewayv1.PathMatchRegularExpression),
+						Value: &path_regex,
+					},
+					Method: common.PtrTo(gatewayv1.HTTPMethod(matcher.Method)),
+				}
+			} else {
+				ruleMatch = gatewayv1.HTTPRouteMatch{
+					Path: &gatewayv1.HTTPPathMatch{
+						Type:  common.PtrTo(gatewayv1.PathMatchExact),
+						Value: &matcher.Path,
+					},
+					Method: common.PtrTo(gatewayv1.HTTPMethod(matcher.Method)),
+				}
 			}
-			if matcher.headers != "" {
-				ruleMatch.Headers = lo.Map(strings.Split(matcher.headers, ParamSeparator), func(header string, _ int) gatewayv1.HTTPHeaderMatch {
+			log.Printf("method: %s path: %s", matcher.Method, matcher.Path)
+			log.Printf("pathparams: %s", matcher.PathParams)
+
+			// Exact
+			// PathPrefix
+			// RegularExpression
+
+			if matcher.Headers != nil && len(matcher.Headers) > 0 {
+				ruleMatch.Headers = lo.Map(matcher.Headers, func(header openapi3.Parameter, _ int) gatewayv1.HTTPHeaderMatch {
 					return gatewayv1.HTTPHeaderMatch{
-						Name: gatewayv1.HTTPHeaderName(header),
+						Name: gatewayv1.HTTPHeaderName(header.Name),
 						Type: common.PtrTo(gatewayv1.HeaderMatchExact),
 					}
 				})
 			}
-			if matcher.params != "" {
-				ruleMatch.QueryParams = lo.Map(strings.Split(matcher.params, ParamSeparator), func(param string, _ int) gatewayv1.HTTPQueryParamMatch {
+			if matcher.Params != nil && len(matcher.Params) > 0 {
+				ruleMatch.QueryParams = lo.Map(matcher.Params, func(param openapi3.Parameter, _ int) gatewayv1.HTTPQueryParamMatch {
 					return gatewayv1.HTTPQueryParamMatch{
-						Name: gatewayv1.HTTPHeaderName(param),
+						Name: gatewayv1.HTTPHeaderName(param.Name),
 						Type: common.PtrTo(gatewayv1.QueryParamMatchExact),
 					}
 				})
@@ -536,18 +611,20 @@ func operationToHTTPMatchers(operation *openapi3.Operation, relativePath string,
 	return lo.Map(expandedServers, toHTTPMatcher(relativePath, method, parameters, errors))
 }
 
+func paramKindFilter(inKind string) func(p *openapi3.ParameterRef, _ int) (openapi3.Parameter, bool) {
+		return func(p *openapi3.ParameterRef, _ int) (openapi3.Parameter, bool) {
+			if p.Value != nil && p.Value.Required && p.Value.In == inKind {
+				return *p.Value, true
+			}
+			return openapi3.Parameter{}, false
+		}
+}
+
 // toHTTPMatcher converts a HTTP method and relative path to a httpRouteMatcher.
 func toHTTPMatcher(relativePath string, method string, parameters openapi3.Parameters, errors field.ErrorList) func(server openapi3.Server, _ int) httpRouteMatcher {
-	paramNameFunc := func(in string) func(p *openapi3.ParameterRef, _ int) (string, bool) {
-		return func(p *openapi3.ParameterRef, _ int) (string, bool) {
-			if p.Value != nil && p.Value.Required && p.Value.In == in {
-				return p.Value.Name, true
-			}
-			return "", false
-		}
-	}
-	headers := strings.Join(lo.FilterMap(parameters, paramNameFunc("header")), ParamSeparator)
-	params := strings.Join(lo.FilterMap(parameters, paramNameFunc("query")), ParamSeparator)
+	headers := lo.FilterMap(parameters, paramKindFilter("header"))
+	params := lo.FilterMap(parameters, paramKindFilter("query"))
+	pathParams := lo.FilterMap(parameters, paramKindFilter("path"))
 
 	return func(server openapi3.Server, _ int) httpRouteMatcher {
 		basePath, err := server.BasePath()
@@ -565,10 +642,11 @@ func toHTTPMatcher(relativePath string, method string, parameters openapi3.Param
 			protocol: strings.ToLower(protocol),
 			host:     uriToHostname(server.URL, 0),
 			httpRouteRuleMatcher: httpRouteRuleMatcher{
-				path:    basePath + relativePath,
-				method:  method,
-				headers: headers,
-				params:  params,
+				Path:    basePath + relativePath,
+				Method:  method,
+				Headers: headers,
+				Params:  params,
+				PathParams: pathParams,
 			},
 		}
 	}
